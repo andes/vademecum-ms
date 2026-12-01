@@ -28,10 +28,14 @@ const buildSearchText = (entry: { nombre: string; [key: string]: unknown }): str
 
 export class VademecumRepository {
 
-    async searchContaining(term: string, limit = 20): Promise<VademecumEntry[]> {
+    async searchMedications(params: { q?: string; action?: string; drug?: string; limit?: number }): Promise<VademecumEntry[]> {
         const redis = getRedisClient();
-        const normalized = normalize(term);
-        if (!normalized) {return [];}
+        const normalizedQ = params.q ? normalize(params.q) : '';
+        const normalizedAction = params.action ? normalize(params.action) : '';
+        const normalizedDrug = params.drug ? normalize(params.drug) : '';
+        const limit = params.limit ?? 20;
+
+        if (!normalizedQ && !normalizedAction && !normalizedDrug) {return [];}
 
         const ids: number[] = [];
         let cursor = '0';
@@ -43,16 +47,31 @@ export class VademecumRepository {
             if (keys.length > 0) {
                 const pipeline = redis.pipeline();
                 for (const key of keys) {
-                    pipeline.hget(key, 'search_text');
+                    pipeline.hmget(key, 'search_text', 'accion', 'accion_descrip', 'droga', 'droga_descrip');
                 }
                 const results = await pipeline.exec();
                 if (results) {
                     for (let i = 0; i < results.length; i++) {
-                        const [, searchText] = results[i] as [Error | null, string | null];
-                        if (searchText && searchText.includes(normalized)) {
-                            const id = parseInt(keys[i].slice(PREFIX_MED.length), 10);
-                            if (!Number.isNaN(id)) {ids.push(id);}
+                        const [, values] = results[i] as [Error | null, Array<string | null> | null];
+                        if (!values) {continue;}
+                        const [searchText, accion, accionDescrip, droga, drogaDescrip] = values;
+
+                        if (normalizedQ && (!searchText || !searchText.includes(normalizedQ))) {
+                            continue;
                         }
+                        if (normalizedAction) {
+                            const matchActionId = accion !== null && accion === normalizedAction;
+                            const matchActionDesc = accionDescrip !== null && normalize(accionDescrip).includes(normalizedAction);
+                            if (!matchActionId && !matchActionDesc) {continue;}
+                        }
+                        if (normalizedDrug) {
+                            const matchDrugId = droga !== null && droga === normalizedDrug;
+                            const matchDrugDesc = drogaDescrip !== null && normalize(drogaDescrip).includes(normalizedDrug);
+                            if (!matchDrugId && !matchDrugDesc) {continue;}
+                        }
+
+                        const id = parseInt(keys[i].slice(PREFIX_MED.length), 10);
+                        if (!Number.isNaN(id)) {ids.push(id);}
                     }
                 }
             }
@@ -63,6 +82,54 @@ export class VademecumRepository {
         const entries = await this.getMedicationsByIds(ids);
         entries.sort((a, b) => a.nombre.localeCompare(b.nombre));
         return entries.slice(0, limit);
+    }
+
+    async searchContaining(term: string, limit = 20): Promise<VademecumEntry[]> {
+        return this.searchMedications({ q: term, limit });
+    }
+
+    async searchActions(term?: string, limit = 20): Promise<Action[]> {
+        return this.searchCatalog(PREFIX_ACCION, term, limit);
+    }
+
+    async searchDrugs(term?: string, limit = 20): Promise<Drug[]> {
+        return this.searchCatalog(PREFIX_DROGA, term, limit);
+    }
+
+    private async searchCatalog(prefix: string, term?: string, limit = 20): Promise<Array<{ id: number; descripcion: string }>> {
+        const redis = getRedisClient();
+        const normalized = term ? normalize(term) : '';
+        const items: Array<{ id: number; descripcion: string }> = [];
+        let cursor = '0';
+
+        do {
+            const [next, keys] = await redis.scan(cursor, 'MATCH', `${prefix}*`, 'COUNT', 1000);
+            cursor = next;
+
+            if (keys.length > 0) {
+                const pipeline = redis.pipeline();
+                for (const key of keys) {
+                    pipeline.hmget(key, 'id', 'descripcion');
+                }
+                const results = await pipeline.exec();
+                if (results) {
+                    for (let i = 0; i < results.length; i++) {
+                        const [, values] = results[i] as [Error | null, Array<string | null> | null];
+                        if (!values) {continue;}
+                        const [rawId, descripcion] = values;
+                        if (!descripcion) {continue;}
+                        if (normalized && !normalize(descripcion).includes(normalized)) {continue;}
+                        const id = parseInt(rawId || keys[i].slice(prefix.length), 10);
+                        if (!Number.isNaN(id)) {
+                            items.push({ id, descripcion });
+                        }
+                    }
+                }
+            }
+        } while (cursor !== '0');
+
+        items.sort((a, b) => a.descripcion.localeCompare(b.descripcion));
+        return items.slice(0, limit);
     }
 
     async getStats(): Promise<VademecumStats> {
