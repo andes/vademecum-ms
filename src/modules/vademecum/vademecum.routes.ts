@@ -7,5 +7,7 @@ import { vademecumController } from './index';
 const router = Router();
 
 router.get('/medications', checkApiKey, vademecumController.searchMedications);
+router.get('/actions', checkApiKey, vademecumController.searchActions);
+router.get('/drugs', checkApiKey, vademecumController.searchDrugs);
 
 export default router;
